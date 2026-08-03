@@ -17,7 +17,13 @@ Python 3 standard library only — no third-party runtime dependencies.
 ## Quick start
 
 ```bash
-python3 clam_reportdiff.py \
+pip install .
+```
+
+installs a `clam-reportdiff` command:
+
+```bash
+clam-reportdiff \
   --old-clam /path/to/clam14/install-release/bin/clam.py \
   --new-clam /path/to/clam15/install-release/bin/clam.py \
   --old-env  CLANG=/opt/homebrew/opt/llvm@14/bin/clang-14 \
@@ -27,7 +33,14 @@ python3 clam_reportdiff.py \
      --crab-check=assert /path/to/test.c
 ```
 
-Exit code is `1` when there is at least one regression, else `0`.
+Without installing, run the driver from a checkout instead — same arguments:
+
+```bash
+python3 clam_reportdiff.py --old-clam ... --new-clam ... -- ...
+```
+
+Exit code is `1` when there is at least one regression, `0` when there is none,
+and `2` when a Clam run failed to produce a report.
 
 ## Documentation
 

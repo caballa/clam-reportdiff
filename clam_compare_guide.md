@@ -117,6 +117,9 @@ Both paths emit the **same** schema, so the comparison is version-agnostic.
 
 ## Quick start
 
+`pip install .` puts a `clam-reportdiff` command on your `PATH`; use it in place
+of `python3 clam_reportdiff.py` below if you installed the package.
+
 ```bash
 python3 clam_reportdiff.py \
   --old-clam /path/to/clam14/install-release/bin/clam.py \

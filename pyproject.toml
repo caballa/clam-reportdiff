@@ -30,6 +30,9 @@ dev = [
     "ruff>=0.5",
 ]
 
+[project.scripts]
+clam-reportdiff = "clam_reportdiff:cli"
+
 [project.urls]
 Homepage = "https://github.com/caballa/clam-reportdiff"
 Issues = "https://github.com/caballa/clam-reportdiff/issues"

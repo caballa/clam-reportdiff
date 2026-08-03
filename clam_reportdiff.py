@@ -234,8 +234,13 @@ def main(argv):
     return 1 if diff["regressed"] else 0
 
 
-if __name__ == "__main__":
+def cli():
+    """Console-script entry point (see [project.scripts] in pyproject.toml)."""
     try:
         sys.exit(main(sys.argv))
     except KeyboardInterrupt:
         pass
+
+
+if __name__ == "__main__":
+    cli()

@@ -118,6 +118,120 @@ def project_invariant(invariant, voi):
     return ", ".join(kept)
 
 
+# Crab region identifiers: @V_9, @V_17.smashed, ...
+RE_REGION = re.compile(r"@V_\d+")
+
+# A Crab identifier token. Used to approximate the operand closure of a
+# constraint; numbers and domain keywords are filtered out by _IDENT_STOP.
+RE_IDENT_TOKEN = re.compile(r"[A-Za-z_@][" + _IDENT + r"]*")
+
+_IDENT_STOP = frozenset(("true", "false", "top", "bot", "oo", "sz", "and", "or",
+                         "not", "int", "bool", "ref", "arr", "region"))
+
+
+def idents(text):
+    """Identifier tokens in `text`, in first-appearance order, deduplicated."""
+    out = []
+    for m in RE_IDENT_TOKEN.finditer(text or ""):
+        tok = m.group(0)
+        if tok.lower() in _IDENT_STOP or tok in out:
+            continue
+        out.append(tok)
+    return out
+
+
+def region_blind(text):
+    """`text` with every region id replaced by a placeholder.
+
+    Two facts that differ only in region numbering share a region-blind form,
+    which is what lets detect_region_renaming() tell renaming from a real delta.
+    """
+    return RE_REGION.sub("@V_?", text or "")
+
+
+def canonicalize_regions(text, mapping):
+    """Rewrite region ids in `text` through `mapping` (see build_region_map)."""
+    return RE_REGION.sub(lambda m: mapping.get(m.group(0), m.group(0)), text or "")
+
+
+def build_region_map(texts, prefix="@R_"):
+    """Map each region id to a positional name, by order of first appearance.
+
+    Region numbering is not stable across Clam versions:
+    the same region can be @V_9 in one run and @V_3 in another, shifting every
+    later id. Relabelling by structural position -- the order regions are first
+    mentioned, which follows the function signature and allocation sites --
+    makes the two runs comparable.
+    """
+    mapping, n = {}, 0
+    for t in texts:
+        for m in RE_REGION.finditer(t or ""):
+            if m.group(0) not in mapping:
+                n += 1
+                mapping[m.group(0)] = "{0}{1}".format(prefix, n)
+    return mapping
+
+
+def detect_region_renaming(lost, gained):
+    """Split a lost/gained fact delta into pure renamings and real changes.
+
+    Pairs a lost fact with a gained fact when the two are identical except for
+    region ids. Returns (pairs, real_lost, real_gained, consistent) where
+    `pairs` is a list of (lost_fact, gained_fact) and `consistent` is True when
+    the pairing induces a genuine bijection on region ids -- i.e. the delta
+    really is nothing but a renaming, rather than a coincidence of shape.
+    """
+    buckets = {}
+    for g in gained:
+        buckets.setdefault(region_blind(g), []).append(g)
+
+    pairs, real_lost = [], []
+    for fact in lost:
+        cands = buckets.get(region_blind(fact))
+        if cands:
+            pairs.append((fact, cands.pop(0)))
+        else:
+            real_lost.append(fact)
+    real_gained = [g for bucket in buckets.values() for g in bucket]
+
+    forward, backward, consistent = {}, {}, True
+    for old_fact, g in pairs:
+        lr, gr = RE_REGION.findall(old_fact), RE_REGION.findall(g)
+        if len(lr) != len(gr):
+            consistent = False
+            continue
+        for a, b in zip(lr, gr):
+            if forward.setdefault(a, b) != b or backward.setdefault(b, a) != a:
+                consistent = False
+    return pairs, real_lost, real_gained, consistent
+
+
+def operand_closure(constraint, invariant, max_rounds=8):
+    """Variables the constraint plausibly depends on, from the report alone.
+
+    Seeds with the identifiers in `constraint` and repeatedly pulls in
+    identifiers that share an invariant clause with something already in the
+    set, to fixpoint. The JSON report carries no def-use chains, so this is an
+    approximation of the real operand closure (cmp15 -> call14 -> ...); it
+    over-approximates, which is the safe direction when the closure is used to
+    *withhold* a causal claim.
+    """
+    closure = set(idents(constraint))
+    if not closure or not invariant:
+        return closure
+    flat = re.sub(r"[(){}]", " ", invariant)
+    clauses = [(c, set(idents(c))) for c in split_clauses(flat)]
+    for _ in range(max_rounds):
+        grown = False
+        for _c, vs in clauses:
+            if vs & closure and not vs <= closure:
+                closure |= vs
+                grown = True
+        if not grown:
+            break
+    return closure
+
+
 def new_report(generator, source=None):
     return {
         "schema_version": SCHEMA_VERSION,

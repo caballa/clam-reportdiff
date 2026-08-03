@@ -1,22 +1,29 @@
 #!/usr/bin/env python3
 """
 One-command driver to compare two Clam versions (e.g. clam 14 vs clam 15) on the
-SAME program and explain any assertion that regressed (was proven, now fails).
+SAME program(s) and explain any assertion that regressed (was proven, now fails).
 
-It runs both clam.py's for you, obtains an LLM-JSON report from each, diffs them
-by assertion id, and explains every regression (deterministic fact-loss diff +
-an LLM-consumable bundle).
+It runs both clam.py's for you, obtains an LLM-JSON report from each, establishes
+whether the two runs even analyze the same program, diffs them by assertion id,
+and explains every regression (deterministic fact-loss diff + an LLM-consumable
+bundle).
 
-How each report is obtained is auto-selected per version:
-  * if the clam supports --ojson-llm (clam 15+), it is used directly -- native,
-    no text parsing;
-  * otherwise (a frozen clam 14 that only has --ocrab) the driver adds
-    --ocrab + --crab-print-invariants + --crab-print-voi and converts the
-    resulting .crabir with ocrab_to_json.py.
+Phase 0 comes first: the two CrabIR programs are compared with invariants
+stripped and region ids canonicalized. If they differ, the analysis diff below
+is downstream of a translation bug and is reported as such -- that distinction
+is what separates a soundness bug from a precision regression.
+
+Report production is controlled by --producer:
+  auto        (default) use the LOWEST COMMON producer across the two sides, so
+              both sides speak the same abstract-state syntax. If either clam
+              lacks --ojson-llm, both run --ocrab.
+  ocrab       force the --ocrab text bridge on both sides.
+  ojson-llm   force the native writer; sides that lack it fall back to --ocrab
+              and the producer mismatch is reported loudly.
 
 Everything is written under --outdir so a human can inspect each stage:
-  <label>.log (clam output), <label>.crabir (only in --ocrab mode),
-  <label>.json (the LLM-JSON report), diff.json, bundle.json.
+  <label>.log (clam output), <label>.crabir, <label>.json (the LLM-JSON report),
+  program_diff.json, diff.json, bundle.json.
 
 Usage:
   clam_reportdiff.py \\
@@ -28,12 +35,19 @@ Usage:
 
 Everything after '--' is the shared clam command line (options + source file),
 passed verbatim to BOTH clam versions. Use --crab-inter for variables-of-influence.
+
+Batch mode: pass --source FILE (repeatable) or --lit-dir DIR and leave the source
+out of the shared args; regressions are then grouped by root-cause signature.
+
+Exit codes: 0 = no regressions, 1 = regressions found, 2 = the tool itself failed.
 """
 
 import sys
 import os
+import re
 import glob
-import json
+import shlex
+import shutil
 import argparse
 import subprocess
 
@@ -42,6 +56,7 @@ import crab_llm_json as J
 import ocrab_to_json
 import compare_results as C
 import explain_regression as E
+import crabir_program as P
 
 # Options the --ocrab (frozen-clam) path needs; the native --ojson-llm path
 # does not need these (the C++ writer computes voi/invariants itself).
@@ -50,6 +65,8 @@ OCRAB_REQUIRED = ["--crab-print-invariants=true", "--crab-print-voi=true"]
 # Options this driver manages itself and therefore strips from the user args.
 MANAGED_PREFIXES = ("--ocrab", "-ocrab", "--ojson", "-ojson", "--ojson-llm",
                     "-ojson-llm", "--crab-print-invariants", "--crab-print-voi")
+
+EXIT_OK, EXIT_REGRESSIONS, EXIT_TOOL_ERROR = 0, 1, 2
 
 
 def strip_managed(shared):
@@ -69,16 +86,158 @@ def strip_managed(shared):
     return clean, dropped
 
 
+# --- lit RUN: lines (#6) -----------------------------------------------------
+
+RE_RUN_LINE = re.compile(r"^\s*(?://|;|#)\s*RUN:\s*(?P<cmd>.*)$")
+
+
+def parse_lit_run(test_path):
+    """Extract the shared clam command line from a lit test's first RUN: line.
+
+    Substitutes %s with the test path, drops the %clam driver token and the
+    "| OutputCheck ..." tail, so the exact failing configuration is reproduced
+    rather than hand-transcribed.
+
+    Returns (args, raw_run_line). Raises ValueError if there is no RUN: line.
+    """
+    with open(test_path, "r") as fd:
+        for line in fd:
+            m = RE_RUN_LINE.match(line)
+            if m:
+                raw = m.group("cmd").strip()
+                break
+        else:
+            raise ValueError("no RUN: line in {0}".format(test_path))
+
+    # keep only the first stage of the pipeline (drop "| OutputCheck %s")
+    cmd = raw.split("|")[0].strip()
+    try:
+        toks = shlex.split(cmd)
+    except ValueError:
+        toks = cmd.split()
+
+    args = []
+    for tok in toks:
+        if tok in ("2>&1", ">&1", "%clam", "%clam.py"):
+            continue
+        if tok.startswith("%clam"):
+            continue
+        args.append(tok.replace("%s", test_path))
+    return args, raw
+
+
+def warn_unresolved_substitutions(args):
+    left = sorted({t for a in args for t in re.findall(r"%[A-Za-z_]+", a)})
+    if left:
+        print("warning: unresolved lit substitution(s) in the extracted command: "
+              "{0}".format(" ".join(left)))
+
+
+def warn_missing_word_size(shared):
+    """clam.py defaults to -m32, which on an arm64 host silently produces an
+    armv4t module with 32-bit pointers -- a documented port trap (#6)."""
+    if not any(t == "-m32" or t == "-m64" for t in shared):
+        print("warning: neither -m32 nor -m64 in the shared args; clam.py defaults "
+              "to -m32, which on an arm64 host yields a 32-bit-pointer module.")
+
+
+# --- producer selection (#2) -------------------------------------------------
+
+_PROBE_CACHE = {}
+
+
 def supports_ojson_llm(clam_py):
-    """True if this clam.py exposes the --ojson-llm option."""
+    """True if this clam.py exposes the --ojson-llm option (memoized, #7)."""
+    key = (sys.executable, os.path.abspath(clam_py))
+    if key in _PROBE_CACHE:
+        return _PROBE_CACHE[key]
     try:
         out = subprocess.run([sys.executable, clam_py, "--help"],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              timeout=60).stdout.decode("utf-8", "replace")
+        found = "ojson-llm" in out
     except Exception:
-        return False
-    return "ojson-llm" in out
+        found = False
+    _PROBE_CACHE[key] = found
+    return found
 
+
+def resolve_producers(requested, old_clam, new_clam):
+    """Pick the producer for each side.
+
+    'auto' deliberately picks the lowest common producer rather than the best
+    per side: comparing an --ocrab report against an --ojson-llm one compares
+    two different abstract-state syntaxes, and region cell contents that the
+    linear-constraint syntax cannot express look exactly like lost facts.
+    """
+    old_native = supports_ojson_llm(old_clam)
+    new_native = supports_ojson_llm(new_clam)
+
+    if requested == "ocrab":
+        return "ocrab", "ocrab", "forced by --producer=ocrab"
+    if requested == "ojson-llm":
+        old_p = "ojson-llm" if old_native else "ocrab"
+        new_p = "ojson-llm" if new_native else "ocrab"
+        return old_p, new_p, "forced by --producer=ojson-llm"
+    if old_native and new_native:
+        return "ojson-llm", "ojson-llm", "both sides support --ojson-llm"
+    which = "old" if not old_native else "new"
+    return "ocrab", "ocrab", ("the {0} clam has no --ojson-llm, so both sides use "
+                              "--ocrab to stay comparable".format(which))
+
+
+# --- provenance (#7) ---------------------------------------------------------
+
+def _git_rev(path):
+    try:
+        out = subprocess.run(["git", "-C", path, "rev-parse", "--short", "HEAD"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=15)
+        return out.stdout.decode().strip() or None
+    except Exception:
+        return None
+
+
+def _repo_root(start):
+    d = os.path.dirname(os.path.abspath(start))
+    for _ in range(8):
+        if os.path.isdir(os.path.join(d, ".git")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return None
+
+
+def collect_provenance(clam_py, env_overrides):
+    """Best-effort origin of one side: revisions, LLVM version, resolved clang.
+
+    Reports get pasted into issues and their origin gets lost (#7). Never raises.
+    """
+    prov = {"clam_py": os.path.abspath(clam_py)}
+    root = _repo_root(clam_py)
+    if root:
+        prov["clam_root"] = root
+        prov["clam_revision"] = _git_rev(root)
+        for cand in ("sea-dsa", "seadsa", os.path.join("external", "sea-dsa")):
+            sd = os.path.join(root, cand)
+            if os.path.isdir(sd):
+                prov["seadsa_revision"] = _git_rev(sd)
+                break
+    clang = (env_overrides or {}).get("CLANG") or shutil.which("clang")
+    prov["clang"] = clang
+    if clang:
+        try:
+            out = subprocess.run([clang, "--version"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, timeout=15)
+            prov["clang_version"] = out.stdout.decode("utf-8", "replace").splitlines()[0]
+        except Exception:
+            prov["clang_version"] = None
+    return prov
+
+
+# --- running one clam --------------------------------------------------------
 
 def _run(cmd, logf, env_overrides):
     env = dict(os.environ)
@@ -93,48 +252,65 @@ def _run(cmd, logf, env_overrides):
     return proc.returncode
 
 
-def get_report(label, clam_py, shared_args, outdir, verbose, env_overrides=None):
-    """Run one clam version and return its LLM-JSON report (or None on failure)."""
+def get_report(label, clam_py, shared_args, outdir, verbose, env_overrides=None,
+               producer="ocrab", want_crabir=True):
+    """Run one clam version.
+
+    Returns (report, crabir_path) -- report is None on failure, crabir_path is
+    None when no CrabIR was produced. CrabIR is requested even on the native
+    path because phase 0 needs it and it costs one extra output file.
+    """
     logf = os.path.join(outdir, label + ".log")
     jpath = os.path.join(outdir, label + ".json")
-    native = supports_ojson_llm(clam_py)
-    mode = "--ojson-llm (native)" if native else "--ocrab + convert"
-    print("[{0}] clam={1}\n       mode: {2}".format(label, clam_py, mode))
+    crabir = os.path.join(outdir, label + ".crabir")
+    print("[{0}] clam={1}\n       producer: {2}".format(label, clam_py, producer))
 
     for stale in glob.glob(os.path.join(outdir, label + "*.crabir")) + \
             glob.glob(os.path.join(outdir, label + "*.json")):
         os.remove(stale)
 
-    if native:
-        cmd = [sys.executable, clam_py] + list(shared_args) + ["--ojson-llm=" + jpath]
-        if _run(cmd, logf, env_overrides) != 0 and \
-                not glob.glob(os.path.join(outdir, label + "*.json")):
-            return _fail(label, logf, verbose)
+    cmd = [sys.executable, clam_py] + list(shared_args)
+    if producer == "ojson-llm":
+        cmd.append("--ojson-llm=" + jpath)
+        if want_crabir:
+            cmd.append("--ocrab=" + crabir)
+    else:
+        cmd += OCRAB_REQUIRED + ["--ocrab=" + crabir]
+
+    rc = _run(cmd, logf, env_overrides)
+
+    crabir_path = _collect_crabir(outdir, label, crabir)
+    if producer == "ojson-llm":
         produced = sorted(glob.glob(os.path.join(outdir, label + "*.json")))
+        if rc != 0 and not produced:
+            return _fail(label, logf, verbose), crabir_path
         if not produced:
-            return _fail(label, logf, verbose)
+            return _fail(label, logf, verbose), crabir_path
         report = _merge_reports([J.load(p) for p in produced], "clam --ojson-llm")
     else:
-        crabir = os.path.join(outdir, label + ".crabir")
-        cmd = [sys.executable, clam_py] + list(shared_args) + OCRAB_REQUIRED + \
-            ["--ocrab=" + crabir]
-        _run(cmd, logf, env_overrides)
-        produced = sorted(glob.glob(os.path.join(outdir, label + "*.crabir")))
-        if not produced:
-            return _fail(label, logf, verbose)
-        if len(produced) > 1 or produced[0] != crabir:  # intra: per-function files
-            with open(crabir, "w") as out:
-                for f in produced:
-                    with open(f) as part:
-                        out.write(part.read())
-                    if f != crabir:
-                        os.remove(f)
-        report = ocrab_to_json.convert(crabir)
+        if not crabir_path:
+            return _fail(label, logf, verbose), None
+        report = ocrab_to_json.convert(crabir_path)
 
     report["source"] = clam_py
     J.dump(report, jpath)
     _report_diagnostics(label, report, jpath)
-    return report
+    return report, crabir_path
+
+
+def _collect_crabir(outdir, label, crabir):
+    """Concatenate per-function .crabir parts (intra mode) into one file."""
+    produced = sorted(glob.glob(os.path.join(outdir, label + "*.crabir")))
+    if not produced:
+        return None
+    if len(produced) > 1 or produced[0] != crabir:
+        with open(crabir, "w") as out:
+            for f in produced:
+                with open(f) as part:
+                    out.write(part.read())
+                if f != crabir:
+                    os.remove(f)
+    return crabir
 
 
 def _fail(label, logf, verbose):
@@ -168,6 +344,166 @@ def _report_diagnostics(label, report, jpath):
               "(need --crab-inter)".format(no_voi))
 
 
+# --- one comparison ----------------------------------------------------------
+
+def run_one(args, shared, outdir, producers, source=None):
+    """Compare the two clams on one program. Returns a result dict or None."""
+    os.makedirs(outdir, exist_ok=True)
+    old_p, new_p = producers
+
+    old_report, old_crabir = get_report(
+        args.old_label, args.old_clam, shared, outdir, args.verbose,
+        _parse_env(args.old_env), old_p, not args.no_program_diff)
+    print()
+    new_report, new_crabir = get_report(
+        args.new_label, args.new_clam, shared, outdir, args.verbose,
+        _parse_env(args.new_env), new_p, not args.no_program_diff)
+    if old_report is None or new_report is None:
+        print("\nAborting: one of the clam runs did not produce a report.")
+        return None
+    print()
+
+    program_diff = None
+    if not args.no_program_diff:
+        if old_crabir and new_crabir:
+            program_diff = P.compare_files(old_crabir, new_crabir)
+            J.dump(program_diff, os.path.join(outdir, "program_diff.json"))
+            P.print_human(program_diff)
+            print()
+        else:
+            print("Phase 0: skipped (no CrabIR from {0} side)\n".format(
+                "old" if not old_crabir else "new"))
+
+    diff = C.compare(old_report, new_report)
+    J.dump(diff, os.path.join(outdir, "diff.json"))
+    C.print_summary(diff, args.verbose)
+
+    _, explanations = E.explain(old_report, new_report)
+    if explanations:
+        print()
+        E.print_human(explanations)
+
+    provenance = {
+        "old": collect_provenance(args.old_clam, _parse_env(args.old_env)),
+        "new": collect_provenance(args.new_clam, _parse_env(args.new_env)),
+        "shared_args": list(shared),
+        "producers": {"old": old_p, "new": new_p},
+    }
+    bundle = E.build_bundle(diff, explanations, program_diff=program_diff,
+                            provenance=provenance,
+                            producers_differ=(old_p != new_p))
+    J.dump(bundle, os.path.join(outdir, "bundle.json"))
+
+    return {
+        "source": source,
+        "outdir": os.path.abspath(outdir),
+        "diff": diff,
+        "explanations": explanations,
+        "program_diff": program_diff,
+        "n_regressed": len(diff["regressed"]),
+    }
+
+
+# --- batch grouping (#5) -----------------------------------------------------
+
+def _mask(text):
+    """Shape of a statement/fact: constants and region ids blanked out.
+
+    Program-diff statements are already canonicalized to @R_n, facts are still
+    raw @V_n; mask_shape handles both.
+    """
+    return P.mask_shape(text)
+
+
+def signature(result):
+    """Root-cause signature of one comparison.
+
+    Two tests share a signature when their programs diverge in the same shape
+    and the same facts are lost modulo constants and region numbering -- which
+    is what "one bug, N failing tests" looks like.
+    """
+    pd = result.get("program_diff") or {}
+    prog = (pd.get("status", "unknown"),
+            tuple(sorted({(_mask(d.get("old")), _mask(d.get("new")))
+                          for d in (pd.get("differences") or [])})))
+    facts, constraints = set(), set()
+    for ex in result.get("explanations", []):
+        facts.update(_mask(f) for f in ex.get("facts_lost", []))
+        constraints.add(_mask(ex.get("constraint")))
+    return (prog, tuple(sorted(facts)), tuple(sorted(constraints)))
+
+
+def group_results(results):
+    groups = {}
+    for r in results:
+        groups.setdefault(signature(r), []).append(r)
+    return list(groups.values())
+
+
+def print_batch_summary(results, groups):
+    print("\n" + "=" * 78)
+    print("BATCH SUMMARY")
+    print("=" * 78)
+    width = max([len(os.path.basename(r["source"] or "?")) for r in results] + [12])
+    print("  {0:<{1}}  {2:>10}  {3}".format("test", width, "regressed", "program"))
+    for r in results:
+        pd = r.get("program_diff") or {}
+        print("  {0:<{1}}  {2:>10}  {3}".format(
+            os.path.basename(r["source"] or "?"), width, r["n_regressed"],
+            pd.get("status", "n/a")))
+
+    n_with_reg = sum(1 for r in results if r["n_regressed"])
+    reg_groups = [g for g in groups if any(r["n_regressed"] for r in g)]
+    print("\n  {0} distinct root cause(s) across {1} test(s) with regressions."
+          .format(len(reg_groups), n_with_reg))
+    for i, g in enumerate(reg_groups, 1):
+        names = ", ".join(os.path.basename(r["source"] or "?") for r in g)
+        pd = (g[0].get("program_diff") or {})
+        print("\n  [{0}] {1} test(s): {2}".format(i, len(g), names))
+        print("      program: {0}".format(pd.get("headline", "n/a")))
+        fd = pd.get("first_difference")
+        if fd:
+            print("      first divergence: {0} -> {1}".format(fd.get("old"), fd.get("new")))
+        for ex in g[0].get("explanations", [])[:1]:
+            print("      confidence: {0}".format(ex.get("confidence")))
+            print("      verdict: {0}".format(ex.get("verdict")))
+
+
+def build_rollup(results, groups):
+    return {
+        "tests": [{"source": r["source"], "outdir": r["outdir"],
+                   "regressed": r["n_regressed"],
+                   "program_status": (r.get("program_diff") or {}).get("status")}
+                  for r in results],
+        "groups": [{
+            "tests": [r["source"] for r in g],
+            "program_status": (g[0].get("program_diff") or {}).get("status"),
+            "program_headline": (g[0].get("program_diff") or {}).get("headline"),
+            "first_difference": (g[0].get("program_diff") or {}).get("first_difference"),
+            "confidence": (g[0]["explanations"][0].get("confidence")
+                           if g[0].get("explanations") else None),
+            "verdict": (g[0]["explanations"][0].get("verdict")
+                        if g[0].get("explanations") else None),
+        } for g in groups if any(r["n_regressed"] for r in g)],
+    }
+
+
+# --- CLI ---------------------------------------------------------------------
+
+def _parse_env(pairs):
+    env = {}
+    for kv in pairs or []:
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            env[k] = v
+    return env
+
+
+def _outdir_for(base, source):
+    stem = os.path.splitext(os.path.basename(source))[0]
+    return os.path.join(base, re.sub(r"[^A-Za-z0-9_.-]", "_", stem))
+
+
 def main(argv):
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -184,54 +520,95 @@ def main(argv):
                         "--old-env CLANG=/opt/homebrew/opt/llvm@14/bin/clang-14")
     p.add_argument("--new-env", action="append", default=[], metavar="KEY=VAL",
                    help="env var for the NEW clam run (repeatable)")
+    p.add_argument("--producer", choices=("auto", "ocrab", "ojson-llm"),
+                   default="auto",
+                   help="how each side's report is produced (default: auto, the "
+                        "lowest common producer across the two sides)")
+    p.add_argument("--no-program-diff", action="store_true",
+                   help="skip the phase-0 program-identity check")
+    p.add_argument("--source", action="append", default=[], metavar="FILE.c",
+                   help="program to analyze (repeatable); enables batch mode. "
+                        "Leave the source out of the shared args when using it.")
+    p.add_argument("--lit-dir", metavar="DIR", default=None,
+                   help="analyze every .c/.cc file in DIR (batch mode)")
+    p.add_argument("--from-lit-run", metavar="FILE", default=None,
+                   help="take the shared clam args from FILE's lit '// RUN:' line")
     p.add_argument("-v", "--verbose", action="store_true")
     p.add_argument("shared", nargs=argparse.REMAINDER,
                    help="after '--': the shared clam options + source file")
     args = p.parse_args(argv[1:])
 
     shared = args.shared[1:] if args.shared and args.shared[0] == "--" else args.shared
+
+    if args.from_lit_run:
+        try:
+            extracted, raw = parse_lit_run(args.from_lit_run)
+        except (OSError, ValueError) as exc:
+            p.error(str(exc))
+        print("Extracted from {0}:\n  RUN: {1}\n  args: {2}\n"
+              .format(args.from_lit_run, raw, " ".join(extracted)))
+        warn_unresolved_substitutions(extracted)
+        shared = extracted + list(shared)
+
     if not shared:
-        p.error("no shared clam command line given after '--'")
+        p.error("no shared clam command line given after '--' (or via --from-lit-run)")
+
     shared, dropped = strip_managed(shared)
     if dropped:
         print("note: dropping options this driver manages itself: {0}\n"
               .format(" ".join(dropped)))
+    warn_missing_word_size(shared)
 
-    def parse_env(pairs):
-        env = {}
-        for kv in pairs:
-            if "=" not in kv:
-                p.error("--*-env expects KEY=VAL, got: {0}".format(kv))
-            k, v = kv.split("=", 1)
-            env[k] = v
-        return env
+    sources = list(args.source)
+    if args.lit_dir:
+        for ext in ("*.c", "*.cc", "*.cpp"):
+            sources.extend(sorted(glob.glob(os.path.join(args.lit_dir, ext))))
+    batch = bool(sources)
+
+    old_p, new_p, why = resolve_producers(args.producer, args.old_clam, args.new_clam)
+    print("Producers: old={0} new={1}  ({2})".format(old_p, new_p, why))
+    if old_p != new_p:
+        print("WARNING: the two sides use different producers. Their "
+              "abstract-state syntaxes differ, so a fact absent on one side may "
+              "be unrepresentable there rather than unproven.")
+    print()
 
     os.makedirs(args.outdir, exist_ok=True)
 
-    old_report = get_report(args.old_label, args.old_clam, shared, args.outdir,
-                            args.verbose, parse_env(args.old_env))
-    print()
-    new_report = get_report(args.new_label, args.new_clam, shared, args.outdir,
-                            args.verbose, parse_env(args.new_env))
-    if old_report is None or new_report is None:
-        print("\nAborting: one of the clam runs did not produce a report.")
-        return 2
-    print()
+    if not batch:
+        result = run_one(args, shared, args.outdir, (old_p, new_p))
+        if result is None:
+            return EXIT_TOOL_ERROR
+        print("\nArtifacts in {0}".format(os.path.abspath(args.outdir)))
+        return EXIT_REGRESSIONS if result["n_regressed"] else EXIT_OK
 
-    diff = C.compare(old_report, new_report)
-    J.dump(diff, os.path.join(args.outdir, "diff.json"))
-    C.print_summary(diff, args.verbose)
+    results, failures = [], []
+    for src in sources:
+        print("\n" + "#" * 78)
+        print("# {0}".format(src))
+        print("#" * 78)
+        outdir = _outdir_for(args.outdir, src)
+        result = run_one(args, list(shared) + [src], outdir, (old_p, new_p), src)
+        if result is None:
+            failures.append(src)
+            continue
+        results.append(result)
 
-    _, explanations = E.explain(old_report, new_report)
-    if explanations:
-        print()
-        E.print_human(explanations)
-        J.dump({"old_source": diff["old_source"], "new_source": diff["new_source"],
-                "warnings": diff["warnings"], "regressions": explanations},
-               os.path.join(args.outdir, "bundle.json"))
+    if not results:
+        print("\nAborting: no source produced a usable comparison.")
+        return EXIT_TOOL_ERROR
 
+    groups = group_results(results)
+    print_batch_summary(results, groups)
+    rollup = build_rollup(results, groups)
+    rollup["failed"] = failures
+    J.dump(rollup, os.path.join(args.outdir, "rollup.json"))
     print("\nArtifacts in {0}".format(os.path.abspath(args.outdir)))
-    return 1 if diff["regressed"] else 0
+    if failures:
+        print("NOTE: {0} source(s) failed to run: {1}".format(
+            len(failures), ", ".join(failures)))
+        return EXIT_TOOL_ERROR
+    return EXIT_REGRESSIONS if any(r["n_regressed"] for r in results) else EXIT_OK
 
 
 def cli():

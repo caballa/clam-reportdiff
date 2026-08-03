@@ -71,6 +71,7 @@ Copy these files from the Clam source tree (`clam/scripts/`) into this repo:
 | `crab_llm_json.py`        | Schema definition, the invariant projector, and shared helpers. **Single source of truth for the JSON format.** |
 | `ocrab_to_json.py`        | Converts a Clam `--ocrab` (`.crabir`) text file into the JSON format. Used for **frozen** Clam versions that lack the native `--ojson-llm` option (e.g. Clam 14). |
 | `compare_results.py`      | Diffs two JSON reports by assertion id; classifies regressed / fixed / unchanged / unmatched. |
+| `crabir_program.py`       | Phase 0: strips invariants, canonicalizes region ids and diffs the two CrabIR **programs** — are the two runs even analyzing the same thing? |
 | `explain_regression.py`   | For each regression: deterministic "facts lost" diff **and** an LLM-consumable bundle. |
 | `clam_reportdiff.py`      | One-command driver: runs both Clam versions, obtains JSON from each, compares, explains. Start here. |
 
@@ -79,9 +80,9 @@ Suggested layout (name the repo's landing doc yourself):
 ```
 clam-compare/
 ├── clam_compare_guide.md     # this file
-├── CLAM_IMPROVEMENTS.md      # asks for Clam to make debugging more deterministic
 ├── crab_llm_json.py
 ├── ocrab_to_json.py
+├── crabir_program.py
 ├── compare_results.py
 ├── explain_regression.py
 └── clam_reportdiff.py
@@ -102,16 +103,48 @@ No third-party dependencies — Python 3 standard library only.
 - Use `--crab-inter` in the shared options: variables-of-influence require the
   inter-procedural analysis.
 
-### How each side's JSON is obtained (auto-selected)
+### How each side's JSON is obtained (`--producer`, default `auto`)
 
-The driver probes each `clam.py` for the `--ojson-llm` option:
+The driver probes each `clam.py` for `--ojson-llm` and picks the **lowest common
+producer across the two sides** — not the best available per side:
 
-- **supports `--ojson-llm`** (Clam 15+): used directly — native, no text parsing.
-- **otherwise** (frozen Clam 14, only `--ocrab`): the driver adds
-  `--ocrab --crab-print-invariants=true --crab-print-voi=true` and converts the
-  resulting `.crabir` with `ocrab_to_json.py`.
+- **both sides support `--ojson-llm`** (Clam 15+): both use it — native, no
+  text parsing.
+- **either side lacks it** (a frozen Clam 14): **both** run
+  `--ocrab --crab-print-invariants=true --crab-print-voi=true` and their
+  `.crabir` is converted by `ocrab_to_json.py`.
 
-Both paths emit the **same** schema, so the comparison is version-agnostic.
+Both paths emit the same schema, but *not* the same abstract-state syntax, and
+that is why the common producer matters. `--ojson-llm` prints a linear
+constraint system, which has no representation for region cell contents:
+
+```
+--ocrab:      ({}, {@V_9[8...11] -> [3,3]; @V_3[4...7] -> [10,10]; ...})
+--ojson-llm:  {true; -i.0 <= -10; i.0 <= 10}
+```
+
+Diffing one against the other makes every memory fact look *lost* when it is
+merely unrepresentable. Force a side with `--producer=ocrab|ojson-llm` if you
+need to; when the two producers end up differing, the driver warns and
+`bundle.json` carries `"producers_differ": true`.
+
+### Phase 0: program identity
+
+Before any invariant is compared, `crabir_program.py` strips the
+`/** INVARIANTS: ... **/` annotations from both `.crabir` files, canonicalizes
+region ids by structural position, and diffs the statement lists. The result is
+classified as `identical` / `renaming_only` / `constants_differ` /
+`region_operands_differ` / `statement_count_differs` / `statements_differ`.
+
+This exists because a fact-loss diff has only one vocabulary — "a fact was
+lost" — and will therefore describe a *translation* bug as a precision
+regression. Those are opposite diagnoses. "Same statements, different
+constants" is the strongest signal available and gets its own headline: it is
+what a wrong byte offset in the frontend looks like.
+
+When phase 0 is clean the driver says so explicitly, which is what licenses
+reading the invariant diff as a genuine precision regression. Skip it with
+`--no-program-diff`.
 
 ---
 
@@ -137,17 +170,53 @@ options itself — don't pass `--ocrab`, `--ojson-llm`,
 `--crab-print-invariants`, or `--crab-print-voi` (they are stripped with a note
 if present).
 
-Exit code is `1` when there is at least one regression, else `0` (handy in CI).
+Exit codes: **0** no regressions, **1** regressions found, **2** the tool itself
+failed — so CI can distinguish "found a regression" from "could not run".
 
 ### Artifacts (under `--outdir`)
 
 | File | What |
 |------|------|
 | `old.log`, `new.log`       | full Clam output of each run (first stop when a run fails) |
-| `old.crabir`               | raw `--ocrab` (only for the `--ocrab` path) |
+| `old.crabir`, `new.crabir` | raw `--ocrab`; requested on both paths because phase 0 needs it |
 | `old.json`, `new.json`     | the per-assertion JSON report of each run |
+| `program_diff.json`        | phase-0 program-identity result |
 | `diff.json`                | machine-readable comparison |
-| `bundle.json`              | per-regression LLM bundle (full entry+exit invariants, facts lost) |
+| `bundle.json`              | per-regression LLM bundle (program diff, provenance, full invariants, facts lost) |
+| `rollup.json`              | batch mode only: per-test results grouped by root cause |
+
+In batch mode each source gets its own subdirectory under `--outdir`, with
+`rollup.json` at the top.
+
+### Batch mode
+
+```bash
+clam-reportdiff --old-clam ... --new-clam ... --outdir ./out \
+  --lit-dir /path/to/clam/tests/array-adapt \
+  -- -m64 -O0 --crab-inter --crab-check=assert
+```
+
+Leave the source file out of the shared args; each `--source` / `--lit-dir`
+entry is appended in turn. Regressions are then grouped by root-cause
+signature — the shape of the program divergence plus the lost facts modulo
+constants and region numbering — and reported as *"N distinct root cause(s)
+across M test(s)"*. "One bug, four failing tests" is the normal case.
+
+### Taking the flags from a lit test
+
+```bash
+clam-reportdiff --old-clam ... --new-clam ... \
+  --from-lit-run /path/to/clam/tests/array-adapt/test-array-adaptive-5.c
+```
+
+Parses the test's first `// RUN:` line, substitutes `%s`, drops `%clam` and the
+`| OutputCheck` tail, and prints what it extracted. Transcribing those flags by
+hand risks comparing something other than the failing configuration —
+`test-array-adaptive-5.c` needs `--lower-unsigned-icmp`, which is easy to miss.
+
+Note that `clam.py` defaults to `-m32`, which on an arm64 host silently yields
+an `armv4t-apple-macosx` module with 32-bit pointers; the driver warns when the
+shared args contain neither `-m32` nor `-m64`.
 
 ---
 
@@ -157,12 +226,16 @@ Exit code is `1` when there is at least one regression, else `0` (handy in CI).
 # 1. Convert a frozen-Clam --ocrab file to JSON
 python3 ocrab_to_json.py run.crabir -o run.json
 
-# 2. Diff two reports
+# 2. Are the two runs even analyzing the same program?
+python3 crabir_program.py old.crabir new.crabir -o program_diff.json
+
+# 3. Diff two reports
 python3 compare_results.py --old old.json --new new.json -o diff.json -v
 
-# 3. Explain the regressions
+# 4. Explain the regressions
 python3 explain_regression.py --old old.json --new new.json \
-        --bundle bundle.json [-v] [--id N]
+        --bundle bundle.json [--old-crabir old.crabir --new-crabir new.crabir] \
+        [-v] [--id N]
 ```
 
 To produce a JSON directly from a Clam that has the native option:
@@ -228,21 +301,54 @@ Notes:
   full entry and exit invariants for both runs so an LLM can reason about causes
   the block-level voi projection cannot capture (see Limitations).
 
-### Worked example (real result)
+**Read the confidence, not just the fact list.** A lost fact is a correlate,
+not a proven cause. The tool computes the constraint's operand closure and
+reports `confidence: high` only when a lost fact actually mentions something in
+it; otherwise it says so and points upstream. Facts that differ only in region
+numbering are moved into `facts_renamed_only` and excluded from `facts_lost`,
+because region ids are not stable across Clam versions and each shift would
+otherwise manufacture one spurious "lost" and one spurious "gained" fact.
+
+Bottom (`_|_`) at a block's **exit** alongside a `FAIL` is the expected shape —
+the failing assert's own assumed constraint is contradictory with what was
+proven — and is not flagged. Bottom at block **entry** is the anomaly.
+
+### Worked example (real result, and a correction)
 
 Comparing Clam 14 vs Clam 15 on `test-array-adaptive-1.c` with
 `--crab-track=sing-mem --crab-dom=int`:
 
 - `compare` reported **1 regressed** (`id=4`, `cmp14`), 3 unchanged, 0 unmatched
-  → id-matching was stable.
+  → id-matching was stable. That part was genuinely useful.
 - The deterministic diff flagged a lost fact about `_0`.
-- The **bundle** made the true cause obvious: Clam 14's block invariant carried
-  the exact array-cell contents (`@V_9[8...11] -> [3,3]`, … and hence
-  `call13 -> [90,90]`), so it proved `cmp14 = (call13 == 90)`. Clam 15's
-  invariant was just `{true; -i.0<=-10; i.0<=10}` — it **lost the array-cell
-  facts**, so the call result was unconstrained and the assertion failed. Root
-  cause: a precision regression in Clam 15's `sing-mem` memory/array
-  abstraction, not a change in the property.
+
+An earlier version of this guide concluded from that a precision regression in
+Clam 15's `sing-mem` memory abstraction. **That conclusion was wrong**, and both
+errors behind it are what phase 0 and the confidence gate now exist to prevent:
+
+- `_0` belongs to a *different, still-passing* assertion. The facts that
+  actually mattered were never in the variables-of-influence at all. The tool
+  now reports `confidence: low` here rather than calling `_0` the direct cause.
+- Clam 15 appeared to have "lost all memory facts" only because the two sides
+  were compared across different producers: `--ojson-llm` cannot print region
+  cells, so they vanished from its output. With `--producer=auto` both sides now
+  speak `--ocrab` and the facts are comparable.
+
+The real cause was found by diffing the two CrabIR programs with invariants
+stripped — exactly what phase 0 now does automatically. 121 statements on both
+sides, differing in two constants in `main`'s global-initializer expansion:
+
+```
+                        LLVM 14                     LLVM 15
+table2[1][1]   array_store(@V_5, 12, 20)   array_store(@V_5,  8, 2)
+table2[5][1]   array_store(@V_7, 44, 60)   array_store(@V_7, 24, 4)
+```
+
+`table2`'s sea-dsa node had fields `{4, 44, 12}` under LLVM 14 and `{4, 8, 24}`
+under LLVM 15; the bug was in `computeGepOffset` in `sea-dsa`, so `t[1][1]` on a
+`uint32_t[6][2]` landed at byte 8 instead of 12. This was never a precision
+regression — Clam 15 *proved* `w == 16` for a program where `w` is 90, which is
+a soundness bug and the more serious diagnosis.
 
 ---
 
@@ -251,12 +357,21 @@ Comparing Clam 14 vs Clam 15 on `test-array-adaptive-1.c` with
 - **Interprocedural assertions**: when an assertion depends on a call result,
   the block-level variables-of-influence are thin; the real cause lives in the
   callee and/or memory regions. Use `bundle.json`'s full invariants (and an LLM)
-  for those. See `CLAM_IMPROVEMENTS.md` for the Clam changes that would make this
-  deterministic.
+  for those. Making this deterministic needs changes on the Clam side.
+- **The operand closure is an approximation.** The JSON report carries no
+  def-use chains, so the closure used to gate causal claims is computed from the
+  constraint's identifiers plus whatever shares an invariant clause with them.
+  It over-approximates — which is the safe direction, since it is used to
+  *withhold* a claim, not to make one.
 - **Cross-version invariant text formats differ** (e.g. Clam 14 prints
-  `v -> [lo,hi]`, Clam 15 prints linear constraints `v <= k`). Id-matching and
-  OK/FAIL status are exact; the fact-diff normalizes whitespace but a raw textual
-  diff of full invariants across versions carries some format noise.
+  `v -> [lo,hi]`, Clam 15 prints linear constraints `v <= k`). Keeping both
+  sides on one producer (`--producer=auto`) avoids the worst of this; id-matching
+  and OK/FAIL status are exact, and the fact-diff normalizes whitespace and
+  region numbering, but a raw textual diff of full invariants across versions
+  still carries some format noise.
+- **Phase 0 needs CrabIR from both sides.** It is requested automatically, but
+  if a Clam produces none the phase is skipped with a note rather than silently
+  passing.
 - The `--ocrab` converter is a **bridge** for frozen Clams; it parses printed
   text and is therefore sensitive to Clam's print format. The native
   `--ojson-llm` path has no such fragility — prefer it whenever available.

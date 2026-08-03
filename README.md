@@ -6,11 +6,18 @@ program and explain any assertion whose result changed between them (typically
 
 Given two Clam builds (e.g. Clam 14 vs Clam 15), the tools here:
 
-1. Turn each Clam run into a per-assertion JSON report.
-2. Diff the two reports and classify assertions as regressed / fixed /
+1. **Establish program identity first** — compare the two CrabIR programs with
+   invariants stripped and region ids canonicalized. If they differ, the
+   analysis is not at fault and the translation is; that is a soundness bug,
+   not a precision regression, and every invariant difference below it is
+   downstream noise.
+2. Turn each Clam run into a per-assertion JSON report, both sides using the
+   same producer so their abstract-state syntaxes are comparable.
+3. Diff the two reports and classify assertions as regressed / fixed /
    unchanged / unmatched.
-3. For each regression, produce a deterministic "facts lost" diff plus a
-   self-contained bundle an LLM can read to narrate the root cause.
+4. For each regression, produce a deterministic "facts lost" diff — with
+   region renaming filtered out and causal claims gated on the constraint's
+   operands — plus a self-contained bundle an LLM can read.
 
 Python 3 standard library only — no third-party runtime dependencies.
 
@@ -39,8 +46,17 @@ Without installing, run the driver from a checkout instead — same arguments:
 python3 clam_reportdiff.py --old-clam ... --new-clam ... -- ...
 ```
 
-Exit code is `1` when there is at least one regression, `0` when there is none,
-and `2` when a Clam run failed to produce a report.
+Exit codes: **0** no regressions, **1** regressions found, **2** the tool itself
+failed (so CI can tell "found a regression" from "could not run").
+
+### Useful flags
+
+| Flag | What |
+|------|------|
+| `--producer {auto,ocrab,ojson-llm}` | How each report is produced. `auto` picks the *lowest common* producer across the two sides — never compares an `--ocrab` report against an `--ojson-llm` one, whose syntax cannot express region cells |
+| `--source FILE` / `--lit-dir DIR`   | Batch mode: analyze many programs, then group regressions by root-cause signature ("1 distinct root cause across 4 tests") |
+| `--from-lit-run FILE`               | Take the shared Clam args from the test's own `// RUN:` line instead of transcribing them by hand |
+| `--no-program-diff`                 | Skip the phase-0 program-identity check |
 
 ## Documentation
 
@@ -51,8 +67,9 @@ Full setup, usage, JSON schema, and interpretation notes live in
 
 | Script | Role |
 |--------|------|
-| `crab_llm_json.py`         | JSON schema definition, invariant projector, shared helpers |
+| `crab_llm_json.py`         | JSON schema definition, invariant projector, region canonicalization, operand closure |
 | `ocrab_to_json.py`         | Convert a frozen Clam's `--ocrab` text output to JSON |
+| `crabir_program.py`        | Phase 0: are the two runs analyzing the same program? |
 | `compare_results.py`       | Diff two JSON reports by assertion id |
 | `explain_regression.py`    | Per-regression facts-lost diff + LLM bundle |
 | `clam_reportdiff.py`       | One-command driver — start here |

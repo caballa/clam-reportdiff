@@ -19,7 +19,7 @@ Everything is written under --outdir so a human can inspect each stage:
   <label>.json (the LLM-JSON report), diff.json, bundle.json.
 
 Usage:
-  compare_clam_versions.py \\
+  clam_reportdiff.py \\
       --old-clam /path/to/clam14/install-release/bin/clam.py \\
       --new-clam /path/to/clam15/install-release/bin/clam.py \\
       --outdir   ./cmp-out \\

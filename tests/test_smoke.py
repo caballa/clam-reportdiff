@@ -9,7 +9,7 @@ MODULES = [
     "ocrab_to_json",
     "compare_results",
     "explain_regression",
-    "compare_clam_versions",
+    "clam_reportdiff",
 ]
 
 

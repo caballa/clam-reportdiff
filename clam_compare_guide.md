@@ -34,7 +34,7 @@ To compare them, both sides must speak the **same JSON schema**:
   `ocrab_to_json.py` (a bridge that parses printed text — kept deliberately
   simple; prefer the native option whenever a Clam has it).
 
-`compare_clam_versions.py` hides this: it probes each `clam.py` and picks the
+`clam_reportdiff.py` hides this: it probes each `clam.py` and picks the
 right path automatically.
 
 ### The native `--ojson-llm` option (newer Clam)
@@ -72,7 +72,7 @@ Copy these files from the Clam source tree (`clam/scripts/`) into this repo:
 | `ocrab_to_json.py`        | Converts a Clam `--ocrab` (`.crabir`) text file into the JSON format. Used for **frozen** Clam versions that lack the native `--ojson-llm` option (e.g. Clam 14). |
 | `compare_results.py`      | Diffs two JSON reports by assertion id; classifies regressed / fixed / unchanged / unmatched. |
 | `explain_regression.py`   | For each regression: deterministic "facts lost" diff **and** an LLM-consumable bundle. |
-| `compare_clam_versions.py`| One-command driver: runs both Clam versions, obtains JSON from each, compares, explains. Start here. |
+| `clam_reportdiff.py`      | One-command driver: runs both Clam versions, obtains JSON from each, compares, explains. Start here. |
 
 Suggested layout (name the repo's landing doc yourself):
 
@@ -84,7 +84,7 @@ clam-compare/
 ├── ocrab_to_json.py
 ├── compare_results.py
 ├── explain_regression.py
-└── compare_clam_versions.py
+└── clam_reportdiff.py
 ```
 
 No third-party dependencies — Python 3 standard library only.
@@ -118,7 +118,7 @@ Both paths emit the **same** schema, so the comparison is version-agnostic.
 ## Quick start
 
 ```bash
-python3 compare_clam_versions.py \
+python3 clam_reportdiff.py \
   --old-clam /path/to/clam14/install-release/bin/clam.py \
   --new-clam /path/to/clam15/install-release/bin/clam.py \
   --old-env  CLANG=/opt/homebrew/opt/llvm@14/bin/clang-14 \

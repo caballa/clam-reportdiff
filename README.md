@@ -17,7 +17,7 @@ Python 3 standard library only — no third-party runtime dependencies.
 ## Quick start
 
 ```bash
-python3 compare_clam_versions.py \
+python3 clam_reportdiff.py \
   --old-clam /path/to/clam14/install-release/bin/clam.py \
   --new-clam /path/to/clam15/install-release/bin/clam.py \
   --old-env  CLANG=/opt/homebrew/opt/llvm@14/bin/clang-14 \
@@ -42,7 +42,7 @@ Full setup, usage, JSON schema, and interpretation notes live in
 | `ocrab_to_json.py`         | Convert a frozen Clam's `--ocrab` text output to JSON |
 | `compare_results.py`       | Diff two JSON reports by assertion id |
 | `explain_regression.py`    | Per-regression facts-lost diff + LLM bundle |
-| `compare_clam_versions.py` | One-command driver — start here |
+| `clam_reportdiff.py`       | One-command driver — start here |
 
 ## Development
 

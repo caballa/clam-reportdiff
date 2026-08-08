@@ -1,4 +1,8 @@
-"""Producer selection (#2), lit RUN: extraction (#6) and batch grouping (#5)."""
+"""Producer selection (#2), lit RUN: extraction (#6), batch grouping (#5) and
+per-invocation timeouts (P1)."""
+
+import os
+import time
 
 import pytest
 
@@ -98,6 +102,59 @@ def test_managed_options_are_stripped():
         ["-O0", "--ocrab=x.crabir", "--crab-print-voi=true", "t.c"])
     assert clean == ["-O0", "t.c"]
     assert "--ocrab=x.crabir" in dropped
+
+
+# --- P1: per-invocation timeout ----------------------------------------------
+
+def test_run_without_timeout_returns_the_exit_code(tmp_path):
+    rc, timed_out = D._run(["sh", "-c", "exit 3"], str(tmp_path / "l.log"), None)
+    assert (rc, timed_out) == (3, False)
+
+
+def test_run_reports_a_timeout_and_says_so_in_the_log(tmp_path):
+    log = tmp_path / "l.log"
+    _rc, timed_out = D._run(["sleep", "30"], str(log), None, timeout=0.5)
+    assert timed_out is True
+    assert "--timeout" in log.read_text()
+
+
+def test_timeout_kills_the_whole_process_group(tmp_path):
+    """clam.py spawns clang/opt/clam; killing only the wrapper would leave the
+    expensive child holding the CPU for the rest of the batch."""
+    pidfile = tmp_path / "pid"
+    _rc, timed_out = D._run(
+        ["sh", "-c", 'sleep 30 & echo $! > "{0}"; wait'.format(pidfile)],
+        str(tmp_path / "l.log"), None, timeout=1.0)
+    assert timed_out is True
+
+    grandchild = int(pidfile.read_text().strip())
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            os.kill(grandchild, 0)
+        except OSError:
+            return
+        time.sleep(0.05)
+    pytest.fail("grandchild {0} survived the timeout".format(grandchild))
+
+
+def test_get_report_reports_a_timeout_as_its_own_status(tmp_path, monkeypatch, capsys):
+    """A timeout is not a failure: it says nothing about the program, whereas a
+    failure usually means clam rejected the command line."""
+    monkeypatch.setattr(D, "_run", lambda *a, **k: (-9, True))
+
+    report, crabir, status = D.get_report(
+        "old", "clam.py", ["t.c"], str(tmp_path), False, timeout=1)
+
+    assert (report, crabir, status) == (None, None, "timeout")
+    assert "exceeded --timeout" in capsys.readouterr().out
+
+
+def test_exit_code_distinguishes_timeout_from_failure():
+    assert D._exit_for(["timed_out"]) == D.EXIT_TIMEOUT
+    assert D._exit_for(["failed"]) == D.EXIT_TOOL_ERROR
+    # a rejected command line needs fixing; a timeout only needs a bigger budget
+    assert D._exit_for(["timed_out", "failed"]) == D.EXIT_TOOL_ERROR
 
 
 # --- #5: grouping ------------------------------------------------------------

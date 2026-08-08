@@ -47,12 +47,14 @@ python3 clam_reportdiff.py --old-clam ... --new-clam ... -- ...
 ```
 
 Exit codes: **0** no regressions, **1** regressions found, **2** the tool itself
-failed (so CI can tell "found a regression" from "could not run").
+failed, **3** a Clam invocation hit `--timeout` (so CI can tell "found a
+regression" from "could not run" from "ran out of time").
 
 ### Useful flags
 
 | Flag | What |
 |------|------|
+| `--timeout SECS`                    | Bound each Clam invocation, killing its whole process group. `timed out` is reported as its own outcome, and batch mode continues to the next program instead of losing the run |
 | `--producer {auto,ocrab,ojson-llm}` | How each report is produced. `auto` picks the *lowest common* producer across the two sides — never compares an `--ocrab` report against an `--ojson-llm` one, whose syntax cannot express region cells |
 | `--source FILE` / `--lit-dir DIR`   | Batch mode: analyze many programs, then group regressions by root-cause signature ("1 distinct root cause across 4 tests") |
 | `--from-lit-run FILE`               | Take the shared Clam args from the test's own `// RUN:` line instead of transcribing them by hand |

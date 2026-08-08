@@ -168,12 +168,19 @@ Also: `--from-lit-run` supplies the source file, so passing the source in the
 shared args too duplicates it on the command line. Either detect the duplicate
 or document that the source must be omitted.
 
-### P8 — Surface the actual clam error
+### P8 — Surface the actual clam error — DONE
 
 `ERROR: [clam16] produced no analysis output. See .../clam16.log` requires
 opening the log to learn anything. Print the last ~15 lines inline, and
 distinguish *clam rejected an option* / *clam crashed* / *clam ran but wrote
 no report*.
+
+*Implemented:* all three, each with the action it calls for, plus the log tail
+inline (`-v` still dumps the whole log). A rejected option is named where the
+message contains it, so the `%opts` case now reads `clam rejected an option:
+%opts` instead of `produced no analysis output`. Crash detection is limited to
+signal deaths and the C/C++ abort shapes, so clam's own use of the word
+"assertion" in check output is not mistaken for one.
 
 ### P9 — The CrabIR program diff is drowned in block renaming
 
@@ -249,7 +256,7 @@ comparison. Good as is.
 | 5 | Resolve `lit.local.cfg` substitutions (P7) | `--from-lit-run` is broken for suites that use `%opts` |
 | 6 | "Assertion deleted" classification (P6) | Distinguishes LLVM-pipeline from analysis causes |
 | 7 | Cost warning for heavy domains (P2) | Explains the wait instead of looking hung |
-| 8 | Inline clam error output (P8) | Config errors currently look like tool bugs |
+| 8 | ~~Inline clam error output (P8)~~ **done** | Config errors currently look like tool bugs |
 | 9 | Canonicalize block/select names (P9) | Program diff is unreadable otherwise |
 | 10 | `--probe-domains` (P11) | Cheap triage |
 | 11 | Doc fixes (P10) | Stale `CLANG` guidance, unqualified `--crab-inter` advice |

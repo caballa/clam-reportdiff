@@ -328,7 +328,7 @@ def get_report(label, clam_py, shared_args, outdir, verbose, env_overrides=None,
     else:
         cmd += OCRAB_REQUIRED + ["--ocrab=" + crabir]
 
-    _rc, timed_out = _run(cmd, logf, env_overrides, timeout)
+    rc, timed_out = _run(cmd, logf, env_overrides, timeout)
     if timed_out:
         # Whatever reached disk is a partial write from a killed process; it is
         # not a report and must not be compared against a complete one.
@@ -340,11 +340,11 @@ def get_report(label, clam_py, shared_args, outdir, verbose, env_overrides=None,
     if producer == "ojson-llm":
         produced = sorted(glob.glob(os.path.join(outdir, label + "*.json")))
         if not produced:
-            return _fail(label, logf, verbose), crabir_path, "error"
+            return _fail(label, logf, verbose, rc), crabir_path, "error"
         report = _merge_reports([J.load(p) for p in produced], "clam --ojson-llm")
     else:
         if not crabir_path:
-            return _fail(label, logf, verbose), None, "error"
+            return _fail(label, logf, verbose, rc), None, "error"
         report = ocrab_to_json.convert(crabir_path)
 
     report["source"] = clam_py
@@ -368,11 +368,112 @@ def _collect_crabir(outdir, label, crabir):
     return crabir
 
 
-def _fail(label, logf, verbose):
-    print("    ERROR: [{0}] produced no analysis output. See {1}".format(label, logf))
-    if verbose and os.path.exists(logf):
-        with open(logf) as log:
-            sys.stdout.write(log.read())
+# --- why did a run produce no report? (P8) -----------------------------------
+
+# An option this clam does not know. LLVM's cl:: parser and clam.py's own
+# argparse word it differently, and clam.py exits before clam even starts.
+RE_REJECTED = re.compile(
+    r"Unknown command line argument"
+    r"|unrecognized arguments?:"
+    r"|error: unknown argument"
+    r"|may not occur positionally"
+    r"|clam(?:\.py)?: error:",
+    re.IGNORECASE)
+
+# Naming the offending option is what makes the message actionable, so it is
+# searched for separately -- the generic wordings above match earlier in the
+# line and would otherwise win.
+RE_REJECTED_OPT = re.compile(
+    r"Unknown command line argument '([^']*)'"
+    r"|unrecognized arguments?: (\S+)"
+    r"|error: unknown argument:? '?([^' ]+)",
+    re.IGNORECASE)
+
+# A crash, not a configuration problem. Deliberately narrow: these have to be
+# the C/C++ abort shapes, not the word "assertion" in clam's own check output.
+RE_CRASHED = re.compile(
+    r"PLEASE submit a bug report"
+    r"|Stack dump:"
+    r"|Assertion failed: \("
+    r"|: Assertion `[^`']*' failed"
+    r"|Segmentation fault"
+    r"|Bus error"
+    r"|terminate called after throwing"
+    r"|libc\+\+abi:")
+
+
+def _classify_failure(rc, log_text):
+    """Why a run produced no report: rejected option / crash / silent run.
+
+    Each calls for a different move -- fix the shared args, file a clam bug, or
+    look at what was actually analyzed -- and the old "produced no analysis
+    output" said none of it, so a config mistake read like a tool bug (P8).
+
+    Returns (kind, headline, hint).
+    """
+    if RE_REJECTED.search(log_text):
+        m = RE_REJECTED_OPT.search(log_text)
+        opt = next((g for g in m.groups() if g), None) if m else None
+        return ("rejected-option",
+                "clam rejected an option" + (": " + opt if opt else ""),
+                "This clam does not accept it; fix the shared args after '--'.")
+
+    if (rc is not None and rc < 0) or RE_CRASHED.search(log_text):
+        if rc is not None and rc < 0:
+            detail = "killed by signal {0}".format(-rc)
+        elif rc:
+            detail = "exit {0}".format(rc)
+        else:
+            detail = "see the log"
+        return ("crashed", "clam crashed ({0})".format(detail),
+                "That is a clam bug rather than a configuration problem; the "
+                "log is the bug report.")
+
+    if rc == 0:
+        return ("no-report", "clam exited 0 but wrote no report",
+                "The run succeeded and produced nothing to compare: check that "
+                "this clam supports the requested producer and that the source "
+                "has functions to analyze.")
+
+    return ("no-report",
+            "clam exited {0} without writing a report".format(rc), None)
+
+
+def _read_log(logf):
+    try:
+        with open(logf, "r", errors="replace") as log:
+            return log.read()
+    except OSError:
+        return ""
+
+
+def _log_tail(text, n=15):
+    return [ln for ln in text.splitlines() if ln.strip()][-n:]
+
+
+def _fail(label, logf, verbose, rc=None):
+    """Report a run that produced no report, inline and classified.
+
+    The log tail is printed here rather than left behind a path: the answer is
+    almost always in the last few lines, and opening a file per side per test
+    is what made batch failures opaque (P8).
+    """
+    text = _read_log(logf)
+    _kind, headline, hint = _classify_failure(rc, text)
+    print("    ERROR: [{0}] {1}. See {2}".format(label, headline, logf))
+    if hint:
+        print("           {0}".format(hint))
+
+    if verbose:
+        sys.stdout.write(text)
+        return None
+    tail = _log_tail(text)
+    if not tail:
+        print("           (the log is empty)")
+    else:
+        print("           last {0} line(s):".format(len(tail)))
+        for line in tail:
+            print("             | " + line)
     return None
 
 

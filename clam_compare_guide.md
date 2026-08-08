@@ -222,6 +222,20 @@ CrabIR file diffed against a complete one is all noise.
 In batch mode each source gets its own subdirectory under `--outdir`, with
 `rollup.json` at the top.
 
+### When a side produces no report
+
+The driver prints the last 15 non-empty lines of that side's log inline, and
+classifies the failure, because the three kinds need different fixes:
+
+| Reported as | Means | What to do |
+|-------------|-------|------------|
+| `clam rejected an option: X` | This Clam does not know `X` — an option added or renamed between versions, or an unresolved lit substitution such as `%opts` | Fix the shared args after `--` |
+| `clam crashed (killed by signal N)` | Died on a signal, or printed an LLVM crash handler / C++ abort | A Clam bug; the log is the bug report |
+| `clam exited 0 but wrote no report` | Ran cleanly and wrote nothing | Check that this Clam supports the requested `--producer`, and that the source has functions to analyze |
+
+A run killed by `--timeout` is none of these and is reported separately.
+`-v` prints the whole log instead of the tail.
+
 ### Batch mode
 
 ```bash

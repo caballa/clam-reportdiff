@@ -157,6 +157,71 @@ def test_exit_code_distinguishes_timeout_from_failure():
     assert D._exit_for(["timed_out", "failed"]) == D.EXIT_TOOL_ERROR
 
 
+# --- P8: why did a run produce no report? ------------------------------------
+
+def test_classify_unknown_llvm_option_names_the_option():
+    kind, headline, hint = D._classify_failure(
+        1, "clam: Unknown command line argument '--crab-widening-delay=15'.  Try: ...")
+    assert kind == "rejected-option"
+    assert "--crab-widening-delay=15" in headline
+    assert "shared args" in hint
+
+
+def test_classify_unresolved_lit_substitution_is_a_rejected_option():
+    """The %opts case: both sides die on an option that is not an option."""
+    kind, headline, _ = D._classify_failure(
+        2, "usage: clam.py ...\nclam.py: error: unrecognized arguments: %opts\n")
+    assert kind == "rejected-option"
+    assert "%opts" in headline
+
+
+def test_classify_signal_death_is_a_crash():
+    kind, headline, _ = D._classify_failure(-11, "starting analysis\n")
+    assert kind == "crashed"
+    assert "signal 11" in headline
+
+
+def test_classify_llvm_crash_handler_is_a_crash():
+    kind, _, _ = D._classify_failure(
+        134, "PLEASE submit a bug report to https://github.com/llvm/llvm-project")
+    assert kind == "crashed"
+
+
+def test_classify_does_not_call_check_output_a_crash():
+    """clam's own output says 'assertion' a lot; only the C/C++ abort shapes
+    are a crash."""
+    kind, _, _ = D._classify_failure(
+        0, "warning: assertion may not hold\n2 safe, 0 error, 1 warning\n")
+    assert kind == "no-report"
+
+
+def test_classify_clean_run_with_no_output_says_so():
+    kind, headline, hint = D._classify_failure(0, "Analyzed 0 functions\n")
+    assert kind == "no-report"
+    assert "exited 0" in headline
+    assert "producer" in hint
+
+
+def test_fail_prints_the_log_tail_inline(tmp_path, capsys):
+    """The point of P8: the answer is in the log, so do not make the user go
+    open it."""
+    log = tmp_path / "new.log"
+    log.write_text("noise\n" * 40 + "clam: Unknown command line argument '--nope'\n")
+
+    assert D._fail("new", str(log), False, 1) is None
+
+    out = capsys.readouterr().out
+    assert "--nope" in out
+    assert out.count(" | ") == 15
+
+
+def test_fail_handles_an_empty_log(tmp_path, capsys):
+    log = tmp_path / "old.log"
+    log.write_text("")
+    D._fail("old", str(log), False, 0)
+    assert "log is empty" in capsys.readouterr().out
+
+
 # --- #5: grouping ------------------------------------------------------------
 
 def _result(source, old_stmt, new_stmt, lost, n=1):

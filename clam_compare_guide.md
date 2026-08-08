@@ -171,7 +171,41 @@ options itself — don't pass `--ocrab`, `--ojson-llm`,
 if present).
 
 Exit codes: **0** no regressions, **1** regressions found, **2** the tool itself
-failed — so CI can distinguish "found a regression" from "could not run".
+failed, **3** a Clam invocation hit `--timeout` and nothing else failed — so CI
+can distinguish "found a regression" from "could not run" from "ran out of
+time".
+
+### Bounding the run time (`--timeout`)
+
+Some configurations do not finish in any usable time. Printing invariants is
+the usual culprit, and its cost depends on the domain: with **Boxes**, turning
+each LDD/BDD invariant into linear constraints can dominate the analysis by
+orders of magnitude, so a program that analyzes in a second may never produce
+a report.
+
+`--timeout SECS` bounds **each Clam invocation** (both sides are given the same
+budget):
+
+```bash
+clam-reportdiff --old-clam ... --new-clam ... --timeout 300 -- ...
+```
+
+Why not just wrap the driver in `timeout(1)`: an external kill lands mid-phase
+and discards every artifact, and in batch mode one slow program takes the whole
+run with it. `--timeout` instead:
+
+- kills the invocation's **whole process group** — `clam.py` is a wrapper that
+  spawns `clang`, `opt` and the `clam` binary, so signalling only the wrapper
+  would leave the expensive child running;
+- records `timed out` as an outcome distinct from `failed`. A failure usually
+  means Clam rejected the command line and needs fixing; a timeout says nothing
+  about the program and only needs a bigger budget;
+- in batch mode, moves on to the next program. Timed-out tests appear in the
+  summary table as `TIMED OUT` and in `rollup.json` under `failed` with their
+  status.
+
+Partial output from a killed run is discarded rather than compared: a truncated
+CrabIR file diffed against a complete one is all noise.
 
 ### Artifacts (under `--outdir`)
 

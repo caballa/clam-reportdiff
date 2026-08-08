@@ -39,7 +39,13 @@ passed verbatim to BOTH clam versions. Use --crab-inter for variables-of-influen
 Batch mode: pass --source FILE (repeatable) or --lit-dir DIR and leave the source
 out of the shared args; regressions are then grouped by root-cause signature.
 
-Exit codes: 0 = no regressions, 1 = regressions found, 2 = the tool itself failed.
+Long runs: --timeout SECS bounds every clam invocation. A timed-out run is a
+distinct outcome from a failed one -- it says nothing about the program, where
+a failure usually means the command line was rejected -- and in batch mode the
+run continues to the next program instead of losing everything.
+
+Exit codes: 0 = no regressions, 1 = regressions found, 2 = the tool itself
+failed, 3 = a clam invocation hit --timeout (and nothing else failed).
 """
 
 import sys
@@ -48,6 +54,7 @@ import re
 import glob
 import shlex
 import shutil
+import signal
 import argparse
 import subprocess
 
@@ -66,7 +73,7 @@ OCRAB_REQUIRED = ["--crab-print-invariants=true", "--crab-print-voi=true"]
 MANAGED_PREFIXES = ("--ocrab", "-ocrab", "--ojson", "-ojson", "--ojson-llm",
                     "-ojson-llm", "--crab-print-invariants", "--crab-print-voi")
 
-EXIT_OK, EXIT_REGRESSIONS, EXIT_TOOL_ERROR = 0, 1, 2
+EXIT_OK, EXIT_REGRESSIONS, EXIT_TOOL_ERROR, EXIT_TIMEOUT = 0, 1, 2, 3
 
 
 def strip_managed(shared):
@@ -239,26 +246,70 @@ def collect_provenance(clam_py, env_overrides):
 
 # --- running one clam --------------------------------------------------------
 
-def _run(cmd, logf, env_overrides):
+def _kill_group(proc):
+    """SIGTERM then SIGKILL the child's entire process group.
+
+    clam.py is a wrapper: it spawns clang, opt and the clam binary. Signalling
+    only the wrapper leaves the expensive child running and holding the CPU for
+    the rest of the batch, so the timeout has to take out the whole group.
+    """
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:  # already reaped
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _run(cmd, logf, env_overrides, timeout=None):
+    """Run one clam invocation. Returns (returncode, timed_out)."""
     env = dict(os.environ)
     env.update(env_overrides or {})
     if env_overrides:
         print("    env: " + " ".join("{0}={1}".format(k, v)
                                      for k, v in env_overrides.items()))
     print("    " + " ".join(cmd))
+    timed_out = False
     with open(logf, "w") as log:
-        proc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
-    print("    exit={0}  log={1}".format(proc.returncode, logf))
-    return proc.returncode
+        # own process group, so a timeout can kill the whole toolchain
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                env=env, start_new_session=True)
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            rc, timed_out = proc.returncode, True
+
+    if timed_out:
+        with open(logf, "a") as log:
+            log.write("\n[clam-reportdiff] killed after {0}s by --timeout\n"
+                      .format(timeout))
+        print("    TIMED OUT after {0}s  log={1}".format(timeout, logf))
+    else:
+        print("    exit={0}  log={1}".format(rc, logf))
+    return rc, timed_out
 
 
 def get_report(label, clam_py, shared_args, outdir, verbose, env_overrides=None,
-               producer="ocrab", want_crabir=True):
+               producer="ocrab", want_crabir=True, timeout=None):
     """Run one clam version.
 
-    Returns (report, crabir_path) -- report is None on failure, crabir_path is
-    None when no CrabIR was produced. CrabIR is requested even on the native
-    path because phase 0 needs it and it costs one extra output file.
+    Returns (report, crabir_path, status). status is "ok", "timeout" or
+    "error"; report is None unless status is "ok", and crabir_path is None when
+    no CrabIR was produced. CrabIR is requested even on the native path because
+    phase 0 needs it and it costs one extra output file.
+
+    A timeout is kept separate from an error on purpose: an error usually means
+    clam rejected the command line, while a timeout means the configuration is
+    simply too expensive and says nothing about the program.
     """
     logf = os.path.join(outdir, label + ".log")
     jpath = os.path.join(outdir, label + ".json")
@@ -277,25 +328,29 @@ def get_report(label, clam_py, shared_args, outdir, verbose, env_overrides=None,
     else:
         cmd += OCRAB_REQUIRED + ["--ocrab=" + crabir]
 
-    rc = _run(cmd, logf, env_overrides)
+    _rc, timed_out = _run(cmd, logf, env_overrides, timeout)
+    if timed_out:
+        # Whatever reached disk is a partial write from a killed process; it is
+        # not a report and must not be compared against a complete one.
+        print("    [{0}] exceeded --timeout={1}s. See {2}".format(
+            label, timeout, logf))
+        return None, None, "timeout"
 
     crabir_path = _collect_crabir(outdir, label, crabir)
     if producer == "ojson-llm":
         produced = sorted(glob.glob(os.path.join(outdir, label + "*.json")))
-        if rc != 0 and not produced:
-            return _fail(label, logf, verbose), crabir_path
         if not produced:
-            return _fail(label, logf, verbose), crabir_path
+            return _fail(label, logf, verbose), crabir_path, "error"
         report = _merge_reports([J.load(p) for p in produced], "clam --ojson-llm")
     else:
         if not crabir_path:
-            return _fail(label, logf, verbose), None
+            return _fail(label, logf, verbose), None, "error"
         report = ocrab_to_json.convert(crabir_path)
 
     report["source"] = clam_py
     J.dump(report, jpath)
     _report_diagnostics(label, report, jpath)
-    return report, crabir_path
+    return report, crabir_path, "ok"
 
 
 def _collect_crabir(outdir, label, crabir):
@@ -347,20 +402,35 @@ def _report_diagnostics(label, report, jpath):
 # --- one comparison ----------------------------------------------------------
 
 def run_one(args, shared, outdir, producers, source=None):
-    """Compare the two clams on one program. Returns a result dict or None."""
+    """Compare the two clams on one program.
+
+    Always returns a result dict; its "status" is "ok", "timed_out" or
+    "failed", and only an "ok" result carries a diff.
+    """
     os.makedirs(outdir, exist_ok=True)
     old_p, new_p = producers
 
-    old_report, old_crabir = get_report(
+    def _outcome(status):
+        return {"source": source, "outdir": os.path.abspath(outdir),
+                "status": status, "n_regressed": 0}
+
+    old_report, old_crabir, old_status = get_report(
         args.old_label, args.old_clam, shared, outdir, args.verbose,
-        _parse_env(args.old_env), old_p, not args.no_program_diff)
+        _parse_env(args.old_env), old_p, not args.no_program_diff, args.timeout)
     print()
-    new_report, new_crabir = get_report(
+    new_report, new_crabir, new_status = get_report(
         args.new_label, args.new_clam, shared, outdir, args.verbose,
-        _parse_env(args.new_env), new_p, not args.no_program_diff)
-    if old_report is None or new_report is None:
-        print("\nAborting: one of the clam runs did not produce a report.")
-        return None
+        _parse_env(args.new_env), new_p, not args.no_program_diff, args.timeout)
+
+    sides = [(args.old_label, old_status), (args.new_label, new_status)]
+    bad = [(label, st) for label, st in sides if st != "ok"]
+    if bad:
+        print("\nAborting: " + "; ".join(
+            "[{0}] {1}".format(label, "timed out" if st == "timeout"
+                               else "produced no report") for label, st in bad))
+        # A timeout dominates: it is a budget problem, not a broken setup.
+        return _outcome("timed_out" if any(st == "timeout" for _, st in bad)
+                        else "failed")
     print()
 
     program_diff = None
@@ -397,6 +467,7 @@ def run_one(args, shared, outdir, producers, source=None):
     return {
         "source": source,
         "outdir": os.path.abspath(outdir),
+        "status": "ok",
         "diff": diff,
         "explanations": explanations,
         "program_diff": program_diff,
@@ -440,17 +511,25 @@ def group_results(results):
     return list(groups.values())
 
 
-def print_batch_summary(results, groups):
+def print_batch_summary(results, groups, failures=()):
     print("\n" + "=" * 78)
     print("BATCH SUMMARY")
     print("=" * 78)
-    width = max([len(os.path.basename(r["source"] or "?")) for r in results] + [12])
+    names = [os.path.basename(r["source"] or "?") for r in results]
+    names += [os.path.basename(s) for s, _ in failures]
+    width = max([len(n) for n in names] + [12])
     print("  {0:<{1}}  {2:>10}  {3}".format("test", width, "regressed", "program"))
     for r in results:
         pd = r.get("program_diff") or {}
         print("  {0:<{1}}  {2:>10}  {3}".format(
             os.path.basename(r["source"] or "?"), width, r["n_regressed"],
             pd.get("status", "n/a")))
+    # A test that never ran is neither "0 regressed" nor a regression; it has
+    # no row of its own unless we give it one.
+    for src, status in failures:
+        print("  {0:<{1}}  {2:>10}  {3}".format(
+            os.path.basename(src), width, "-",
+            "TIMED OUT" if status == "timed_out" else "FAILED"))
 
     n_with_reg = sum(1 for r in results if r["n_regressed"])
     reg_groups = [g for g in groups if any(r["n_regressed"] for r in g)]
@@ -524,6 +603,11 @@ def main(argv):
                    default="auto",
                    help="how each side's report is produced (default: auto, the "
                         "lowest common producer across the two sides)")
+    p.add_argument("--timeout", type=float, default=None, metavar="SECS",
+                   help="kill each clam invocation (and its whole process "
+                        "group) after SECS seconds. Reported as 'timed out', "
+                        "distinct from a failed run; in batch mode the run "
+                        "continues to the next program")
     p.add_argument("--no-program-diff", action="store_true",
                    help="skip the phase-0 program-identity check")
     p.add_argument("--source", action="append", default=[], metavar="FILE.c",
@@ -537,6 +621,9 @@ def main(argv):
     p.add_argument("shared", nargs=argparse.REMAINDER,
                    help="after '--': the shared clam options + source file")
     args = p.parse_args(argv[1:])
+
+    if args.timeout is not None and args.timeout <= 0:
+        p.error("--timeout must be positive")
 
     shared = args.shared[1:] if args.shared and args.shared[0] == "--" else args.shared
 
@@ -577,9 +664,9 @@ def main(argv):
 
     if not batch:
         result = run_one(args, shared, args.outdir, (old_p, new_p))
-        if result is None:
-            return EXIT_TOOL_ERROR
         print("\nArtifacts in {0}".format(os.path.abspath(args.outdir)))
+        if result["status"] != "ok":
+            return _exit_for([result["status"]])
         return EXIT_REGRESSIONS if result["n_regressed"] else EXIT_OK
 
     results, failures = [], []
@@ -589,26 +676,40 @@ def main(argv):
         print("#" * 78)
         outdir = _outdir_for(args.outdir, src)
         result = run_one(args, list(shared) + [src], outdir, (old_p, new_p), src)
-        if result is None:
-            failures.append(src)
+        if result["status"] != "ok":
+            failures.append((src, result["status"]))
             continue
         results.append(result)
 
     if not results:
         print("\nAborting: no source produced a usable comparison.")
-        return EXIT_TOOL_ERROR
+        return _exit_for([st for _, st in failures])
 
     groups = group_results(results)
-    print_batch_summary(results, groups)
+    print_batch_summary(results, groups, failures)
     rollup = build_rollup(results, groups)
-    rollup["failed"] = failures
+    rollup["failed"] = [{"source": s, "status": st} for s, st in failures]
     J.dump(rollup, os.path.join(args.outdir, "rollup.json"))
     print("\nArtifacts in {0}".format(os.path.abspath(args.outdir)))
     if failures:
-        print("NOTE: {0} source(s) failed to run: {1}".format(
-            len(failures), ", ".join(failures)))
-        return EXIT_TOOL_ERROR
+        for status, title in (("timed_out", "timed out"), ("failed", "failed to run")):
+            named = [s for s, st in failures if st == status]
+            if named:
+                print("NOTE: {0} source(s) {1}: {2}".format(
+                    len(named), title, ", ".join(named)))
+        return _exit_for([st for _, st in failures])
     return EXIT_REGRESSIONS if any(r["n_regressed"] for r in results) else EXIT_OK
+
+
+def _exit_for(statuses):
+    """Exit code for a run in which some comparison did not complete.
+
+    A hard failure outranks a timeout: a rejected command line needs fixing,
+    while a timeout only needs a larger budget.
+    """
+    if any(st == "failed" for st in statuses):
+        return EXIT_TOOL_ERROR
+    return EXIT_TIMEOUT if any(st == "timed_out" for st in statuses) else EXIT_TOOL_ERROR
 
 
 def cli():
